@@ -12,6 +12,7 @@ import uuid
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -61,6 +62,8 @@ from .market import get_market, parse_time
 _LOGGER = logging.getLogger(__name__)
 TICK = timedelta(seconds=60)
 SENSOR_LOST_S = 1800
+RESTART_HOLD_S = 600  # zo lang na een herstart sluit oude of tijdelijk afwijkende informatie een lopende beurt niet af
+RESTART_FILL_S = 900  # een gat tot zo lang (herstart) telt mee met het laatst gemelde vermogen
 
 
 def fmt_duration(seconds: float) -> str:
@@ -187,31 +190,53 @@ class ApplianceManager:
         self.pending_dry_programs = list(stored.get("pending_dry_programs", []))
         self.pending_dry_since = [float(t) for t in stored.get("pending_dry_since", [])]
         self._sync_rounds()
+        now = time.time()
         # een lopende meting alleen hervatten als de manier van detecteren niet is gewijzigd
         if stored.get("detector") and stored.get("state_mode", False) == self.detector.config.state_mode:
-            self.detector.load(stored["detector"])
+            # draaide het apparaat tijdens een herstart door, dan loopt dezelfde beurt verder
+            self.detector.load(stored["detector"], now=now, fill_s=RESTART_FILL_S)
+            if self.detector.running:
+                self.detector.hold_until = now + RESTART_HOLD_S
         self._unsub = [
             async_track_state_change_event(self.hass, [self.power_entity], self._on_power),
             async_track_time_interval(self.hass, self._on_tick, TICK),
             self.hass.bus.async_listen(EVENT_CYCLE_FINISHED, self._on_other_cycle),
+            # bij afsluiten de lopende meting bewaren, zodat die na de herstart verder kan
+            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop),
         ]
+        # het vermogen van nu: na een herstart komt er pas een wijziging als het vermogen verandert
+        watt = self._current_power()
+        if watt is None:
+            self._lost_since = now
         if self.state_entity:
             self._unsub.append(async_track_state_change_event(self.hass, [self.state_entity], self._on_state))
             # de status van nu overnemen: na een herstart komt er geen wijziging als het apparaat al draait
             current = self.hass.states.get(self.state_entity)
             phase = self._phase(current.state) if current else None
             if phase is not None:
-                # ook het vermogen van nu, anders telt het verbruik pas mee vanaf de volgende meting
-                power = self.hass.states.get(self.power_entity)
-                try:
-                    watt = float(power.state) if power is not None else None
-                except ValueError:
-                    watt = None
                 if watt is not None:
-                    self.detector.last_power = watt * (1000.0 if power.attributes.get("unit_of_measurement") == "kW" else 1.0)
-                self._feed_state(time.time(), phase)
+                    self.detector.last_power = watt
+                self._feed_state(now, phase)
+        elif watt is not None:
+            self._feed(now, watt)
         self.refresh_advice()
         self.hass.async_create_task(self.async_replan())
+
+    def _current_power(self) -> float | None:
+        """Het vermogen dat de sensor nu meldt, in W; None als dat (nog) niet bekend is."""
+        state = self.hass.states.get(self.power_entity)
+        if state is None or state.state in UNAVAILABLE:
+            return None
+        try:
+            watt = float(state.state)
+        except ValueError:
+            return None
+        return watt * (1000.0 if state.attributes.get("unit_of_measurement") == "kW" else 1.0)
+
+    @callback
+    def _on_ha_stop(self, event: Event) -> None:
+        """Home Assistant stopt: de opslag schrijft dit nog weg voordat alles uitgaat."""
+        self._save()
 
     async def async_stop(self) -> None:
         for unsub in self._unsub:
@@ -263,7 +288,7 @@ class ApplianceManager:
         was_running = self.detector.running
         self._feed(state.last_updated.timestamp(), power)
         if self.detector.running != was_running:
-            self.notify()
+            self._running_changed()
 
     @callback
     def _on_state(self, event: Event) -> None:
@@ -274,7 +299,12 @@ class ApplianceManager:
         was_running = self.detector.running
         self._feed_state(state.last_updated.timestamp(), phase)
         if self.detector.running != was_running:
-            self.notify()
+            self._running_changed()
+
+    def _running_changed(self) -> None:
+        # het begin van een beurt meteen bewaren: na een herstart loopt dan dezelfde beurt verder
+        self._save()
+        self.notify()
 
     def _feed_state(self, ts: float, phase: str) -> None:
         self._after_update(self.detector.update_state(ts, phase))
@@ -715,6 +745,46 @@ class ApplianceManager:
         programs = [self._dry_program(p) for p in self.pending_dry_programs]
         return [p.name if p else None for p in programs]
 
+    def _drying_first_pending(self) -> bool:
+        """Draait de droger nu de eerste droogbeurt die klaarligt? Dat is zo als hij startte nadat die was klaar was."""
+        dryer = self.dryer
+        return bool(
+            self.pending_dry
+            and self.pending_dry_since
+            and dryer is not None
+            and dryer.detector.running
+            and dryer.detector.start is not None
+            and dryer.detector.start >= self.pending_dry_since[0] - 60
+        )
+
+    def mark_dry_done(self, count: int = 1) -> int:
+        """Meld droogbeurten die klaarlagen af als gedaan; geeft terug hoeveel er zijn afgemeld.
+
+        Voor als de droger een droogbeurt niet (apart) heeft gemeten, bijvoorbeeld omdat
+        twee beurten direct achter elkaar als één zijn geteld. De oudste droogbeurt vervalt.
+        Draait de droger nu een droogbeurt die klaarlag, dan blijft die staan zolang er
+        andere zijn: die valt vanzelf weg zodra de droger klaar is.
+        Aangeroepen op de droger geldt het voor de wasmachine die deze droger gebruikt.
+        """
+        if not self.is_washer:
+            washers = self._washers()
+            if not washers:
+                raise HomeAssistantError(f"{self.entry.title} is niet als droger aan een wasmachine gekoppeld")
+            washer = next((w for w in washers if w.pending_dry > 0), washers[0])
+            return washer.mark_dry_done(count)
+        self._sync_rounds()
+        if self.pending_dry == 0:
+            raise HomeAssistantError("Er ligt geen droogbeurt klaar om af te melden")
+        done = 0
+        for _ in range(min(max(1, int(count)), self.pending_dry)):
+            index = 1 if self.pending_dry > 1 and self._drying_first_pending() else 0
+            self.pending_dry -= 1
+            self.pending_dry_programs.pop(index)
+            self.pending_dry_since.pop(index)
+            done += 1
+        self._changed()
+        return done
+
     def set_dry_program(self, name: str) -> None:
         dryer = self.dryer
         program = dryer.program_by_name(name) if dryer else None
@@ -841,15 +911,8 @@ class ApplianceManager:
             ready = None
             offset = 0
             washed_at: list[float | None] = list(self.pending_dry_since)
-            # draait de droger en is hij gestart nadat de eerste was klaar was, dan is dat die droogbeurt:
-            # hij hoeft niet nog een keer te worden gepland
-            drying_now = bool(
-                loose
-                and dryer is not None
-                and dryer.detector.running
-                and dryer.detector.start is not None
-                and dryer.detector.start >= self.pending_dry_since[0] - 60
-            )
+            # draait de droger de eerste droogbeurt die klaarlag, dan hoeft die niet nog een keer te worden gepland
+            drying_now = bool(loose) and self._drying_first_pending()
             drying_program = loose[0] if drying_now else None
             if drying_now:
                 loose, washed_at = loose[1:], washed_at[1:]

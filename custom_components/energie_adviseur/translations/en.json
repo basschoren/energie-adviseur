@@ -273,6 +273,11 @@
         "name": "Air conditioner cheaper than gas"
       }
     },
+    "button": {
+      "dry_done": {
+        "name": "Drying run done"
+      }
+    },
     "select": {
       "program": {
         "name": "Programme for advice"
@@ -383,6 +388,20 @@
         "dry_program": {
           "name": "Dry programme",
           "description": "Name of a learned programme of the linked dryer; empty follows the selected dry programme."
+        }
+      }
+    },
+    "mark_dry_done": {
+      "name": "Mark drying run as done",
+      "description": "A load waiting for the dryer has already been dried, but the dryer did not detect it separately (for example two runs counted as one). The oldest waiting drying run is removed from the laundry plan.",
+      "fields": {
+        "appliance": {
+          "name": "Appliance",
+          "description": "The washing machine, or the dryer linked to it."
+        },
+        "count": {
+          "name": "Number",
+          "description": "How many drying runs are done."
         }
       }
     },

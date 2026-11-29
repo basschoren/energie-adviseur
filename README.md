@@ -47,6 +47,12 @@ Meldt je apparaat zelf zijn toestand (bijvoorbeeld een vaatwasser met de statuss
 
 Een cyclus eindigt zodra de status iets anders wordt dan actief of gepauzeerd. Meldt de sensor even niets (*unavailable* of *unknown*), dan blijft de laatste status gelden. Historie inlezen en *Opnieuw ophalen* gebruiken ook de historie van de statussensor.
 
+### Herstart van Home Assistant tijdens een programma
+
+Draait een apparaat terwijl Home Assistant herstart, dan loopt na de herstart dezelfde beurt verder: met hetzelfde begin, en met de naam die je de beurt al had gegeven. Het begin van een beurt wordt meteen bewaard, en bij het afsluiten van Home Assistant ook de stand van de meting. Een herstart van hooguit 15 minuten telt mee met het laatst gemeten vermogen.
+
+De eerste 10 minuten na de herstart sluit oude of tijdelijk afwijkende informatie de beurt niet af: met alleen een vermogenssensor wacht de integratie op een nieuwe meting, en met een statussensor telt een status die even iets anders meldt (een integratie die nog verbinding maakt) niet als einde. Was het programma tijdens de herstart al klaar, dan eindigt de cyclus op het moment van de herstart.
+
 ### Aanwezigheid uit je agenda
 
 Kies bij de algemene instellingen een of meer agenda's bij *Agenda's voor aanwezigheid*. Tijdens afspraken waarin je op **bezet** staat, ben je niet thuis: voor die tijd wordt geen start gepland, niet in de wasdag en niet in het advies per apparaat. Een afspraak die op **vrij** staat telt niet mee, en een afspraak die je hebt afgewezen ook niet. Een apparaat mag wel doordraaien terwijl je weg bent; het gaat om het moment van aanzetten.
@@ -175,6 +181,7 @@ Wasdag (bij de wasmachine):
 - De planning rekent met de duur en het verbruik van het programma van elke ronde. De wasmachine draait door terwijl de droger bezig is; een droogbeurt begint minstens 10 minuten en hooguit 3 uur na de was van dezelfde ronde, en altijd op dezelfde dag als die was. Dat geldt ook voor een droogbeurt die klaarligt en voor de was die nu draait: is een later moment goedkoper voor de hele wasdag, dan schuift de droogbeurt hooguit 3 uur op, nooit naar morgen. Kan dat niet meer (buiten je tijdvenster, niet thuis of al langer dan 3 uur geleden gewassen), dan staat hij op het eerste moment dat wel kan.
 - Attributen van **Wasplanning**: `planning` (per stap ook `programma`, `ronde`, `soort` en `kosten`), `rondes`, `droogbeurten_die_klaarliggen`, `kosten`, `besparing` (ten opzichte van alles zo vroeg mogelijk achter elkaar draaien), `wasprogrammas` en `droogprogrammas`. Passen niet alle wasjes binnen de bekende prijzen, dan staan de laatste rondes niet in het plan: `niet_ingepland` telt ze en `toelichting` zegt tot wanneer de prijzen bekend zijn.
 - De teller loopt af wanneer een was klaar is. Een was die klaar is maar nog niet gedroogd, blijft in de planning staan. Start je de droger nadat die was klaar was, dan geldt dat als zijn droogbeurt: die verdwijnt uit het plan zodra de droger draait (attribuut `droger_draait_droogbeurt`) en de rest wordt gepland vanaf het moment dat de droger weer vrij is.
+- **Droogbeurt gedaan**: heeft de droger een droogbeurt niet apart gezien, bijvoorbeeld omdat je twee keer direct na elkaar droogde en hij dat als één beurt telde, dan blijft er een droogbeurt klaarliggen die er niet meer is. Druk dan op de knop **Droogbeurt gedaan** bij de wasmachine, op *Al gedroogd* in de dashboardkaart, of gebruik de actie `energie_adviseur.mark_dry_done` (met `appliance` de wasmachine of de droger, en eventueel `count`). De oudste droogbeurt die klaarligt verdwijnt uit het overzicht en de planning. Draait de droger nu een droogbeurt die klaarlag, dan blijft die staan zolang er nog andere klaarliggen: die verdwijnt vanzelf zodra de droger klaar is.
 
 Verwarming:
 

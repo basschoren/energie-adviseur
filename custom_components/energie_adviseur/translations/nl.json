@@ -273,6 +273,11 @@
         "name": "Airco voordeliger dan gas"
       }
     },
+    "button": {
+      "dry_done": {
+        "name": "Droogbeurt gedaan"
+      }
+    },
     "select": {
       "program": {
         "name": "Programma voor advies"
@@ -383,6 +388,20 @@
         "dry_program": {
           "name": "Droogprogramma",
           "description": "Naam van een geleerd programma van de gekoppelde droger; leeg volgt het gekozen droogprogramma."
+        }
+      }
+    },
+    "mark_dry_done": {
+      "name": "Droogbeurt afmelden",
+      "description": "Een was die klaarlag om te drogen is al gedroogd, maar de droger heeft die beurt niet apart gezien (bijvoorbeeld twee beurten als één geteld). De oudste droogbeurt die klaarligt verdwijnt uit de wasplanning.",
+      "fields": {
+        "appliance": {
+          "name": "Apparaat",
+          "description": "De wasmachine, of de droger die eraan gekoppeld is."
+        },
+        "count": {
+          "name": "Aantal",
+          "description": "Hoeveel droogbeurten er gedaan zijn."
         }
       }
     },

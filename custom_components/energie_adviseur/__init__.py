@@ -21,7 +21,7 @@ from .hub import HubManager
 from .market import Market
 from .panel import async_setup_panel
 
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SELECT, Platform.SENSOR, Platform.TEXT]
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.NUMBER, Platform.SELECT, Platform.SENSOR, Platform.TEXT]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 MANAGERS = {KIND_HUB: HubManager, KIND_APPLIANCE: ApplianceManager, KIND_HEATING: HeatingManager}
 
@@ -59,6 +59,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if "wash_program" not in call.data and "dry_program" not in call.data:
             raise HomeAssistantError("Geef een wasprogramma of een droogprogramma op")
         manager.set_round_program(call.data["round"], call.data.get("wash_program"), call.data.get("dry_program"))
+
+    async def mark_dry_done(call: ServiceCall) -> ServiceResponse:
+        manager = _manager(hass, call.data["appliance"], ApplianceManager)
+        return {"afgemeld": manager.mark_dry_done(call.data["count"])}
 
     async def delete_cycle(call: ServiceCall) -> None:
         _manager(hass, call.data["appliance"], ApplianceManager).delete_cycle(call.data["cycle_id"])
@@ -132,6 +136,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional("dry_program"): cv.string,
             }
         ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "mark_dry_done",
+        mark_dry_done,
+        vol.Schema({**appliance, vol.Optional("count", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=6))}),
+        supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(
         DOMAIN, "delete_cycle", delete_cycle, vol.Schema({**appliance, vol.Required("cycle_id"): cv.string})

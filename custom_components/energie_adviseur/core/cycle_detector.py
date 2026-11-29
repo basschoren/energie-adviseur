@@ -262,6 +262,11 @@ class CycleDetector:
     phase: str = OTHER  # laatst gemelde status (alleen met een statussensor)
     pause_since: float | None = None
     paused_s: float = 0.0
+    # Na een herstart sluit de detector de beurt die liep tot dit moment niet af op oude
+    # gegevens: met vermogen niet zonder nieuwe meting, met een statussensor niet op een
+    # status die even iets anders meldt (een integratie die nog verbinding maakt).
+    hold_until: float | None = None
+    other_since: float | None = None  # sinds wanneer de status tijdens het wachten iets anders meldt
 
     def update(self, ts: float, power: float | None = None) -> Cycle | None:
         """Verwerk een meting (of een tik zonder nieuwe meting).
@@ -273,6 +278,8 @@ class CycleDetector:
             self.last_power = max(0.0, power)
         if self.config.state_mode:
             return self._step_state(ts)
+        if power is not None:
+            self.hold_until = None  # er is weer gemeten: vanaf nu gaat alles weer gewoon
         p = self.last_power
         cfg = self.config
 
@@ -296,6 +303,8 @@ class CycleDetector:
             self.wh_at_low = self.wh
         if ts - self.low_since < cfg.stop_delay_s:
             return None
+        if self.hold_until is not None and ts < self.hold_until:
+            return None  # net herstart: eerst een nieuwe meting afwachten
         return self._finish()
 
     def update_state(self, ts: float, phase: str) -> Cycle | None:
@@ -329,19 +338,35 @@ class CycleDetector:
 
         self.peak_w = max(self.peak_w, self.last_power)
         if self.phase == RUNNING:
+            self.other_since = None
             if self.pause_since is not None:
                 self.paused_s += ts - self.pause_since
                 self.pause_since = None
             return None
         if self.phase == PAUSED:
+            self.other_since = None
             if self.pause_since is None:
                 self.pause_since = ts
             return None
+        if self.hold_until is not None and ts < self.hold_until:
+            # net herstart: een status die even iets anders meldt, sluit de beurt nog niet af
+            if self.other_since is None:
+                self.other_since = ts
+                self.wh_at_low = self.wh
+            return None
         return self._finish_state(ts)
 
-    def restored(self) -> None:
-        """Aanroepen na herstart: het gat in de meting niet meetellen."""
-        self.last_ts = None
+    def restored(self, now: float | None = None, fill_s: float = 0.0) -> None:
+        """Aanroepen na herstart.
+
+        Een kort gat in de meting (hooguit `fill_s` seconden tot `now`) telt mee met het
+        laatst gemelde vermogen, net als de tijd tussen twee metingen. Een langer gat telt
+        niet mee: wat het apparaat toen deed is onbekend.
+        """
+        if now is not None and self.last_ts is not None and 0 <= now - self.last_ts <= fill_s:
+            self._advance(now)
+        else:
+            self.last_ts = None
 
     @property
     def energy_kwh(self) -> float:
@@ -356,6 +381,8 @@ class CycleDetector:
         self.wh = self.wh_at_low = self.peak_w = 0.0
         self.buckets = []
         self.fine = []
+        self.hold_until = None
+        self.other_since = None
 
     def _integrate(self, t0: float, t1: float, power: float) -> None:
         assert self.start is not None
@@ -392,12 +419,17 @@ class CycleDetector:
     def _finish_state(self, ts: float) -> Cycle | None:
         assert self.start is not None
         start = self.start
-        end = self.pause_since if self.pause_since is not None else ts  # gestopt vanuit pauze: einde is het begin van de pauze
+        if self.pause_since is not None:
+            end, wh = self.pause_since, self.wh  # gestopt vanuit pauze: einde is het begin van de pauze
+        elif self.other_since is not None:
+            end, wh = self.other_since, self.wh_at_low  # na een herstart gestopt: einde is de eerste andere status
+        else:
+            end, wh = ts, self.wh
         duration = end - start - self.paused_s
         cycle = Cycle(
             start=start,
             end=end,
-            energy_kwh=round(self.wh / 1000.0, 4),
+            energy_kwh=round(wh / 1000.0, 4),
             profile=_to_watts(self.buckets, SLOT_S, duration),
             peak_w=round(self.peak_w, 1),
             cycle_id=str(int(start)),
@@ -415,8 +447,8 @@ class CycleDetector:
         data.pop("config")
         return data
 
-    def load(self, data: dict[str, Any]) -> None:
+    def load(self, data: dict[str, Any], now: float | None = None, fill_s: float = 0.0) -> None:
         for key, value in data.items():
             if key != "config" and hasattr(self, key):
                 setattr(self, key, value)
-        self.restored()
+        self.restored(now, fill_s)

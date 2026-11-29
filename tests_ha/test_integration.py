@@ -926,7 +926,8 @@ async def test_state_sensor_in_flow(hass: HomeAssistant) -> None:
 async def test_switching_to_state_sensor_drops_running_measurement(hass: HomeAssistant) -> None:
     """Stand-by boven de startdrempel mag na het instellen van de statussensor geen cyclus opleveren."""
     set_prices(hass)
-    hass.states.async_set("sensor.vw_power", "15", {"unit_of_measurement": "W"})
+    # bij het opstarten nog 0 W: het vermogen van nu telt anders al mee voor de metingen hieronder, die in het verleden liggen
+    hass.states.async_set("sensor.vw_power", "0", {"unit_of_measurement": "W"})
     hass.states.async_set(STATE, "Ready To Start")
     await add(hass, HUB, "Energie Adviseur", "hub")
     data = appliance("Vaatwasser", "dishwasher", "sensor.vw_power")
@@ -1191,3 +1192,255 @@ async def test_advice_today_and_tomorrow(hass: HomeAssistant, freezer) -> None:
     manager.refresh_advice()
     assert manager.tomorrow_saving == pytest.approx(-0.20, abs=0.02)
     assert "Vandaag is ca. €0.2" in manager.summary()
+
+
+async def test_mark_dry_done(hass: HomeAssistant) -> None:
+    """Een droogbeurt die de droger niet apart zag, met de hand afmelden: knop en actie."""
+    set_prices(hass)
+    hass.states.async_set("sensor.droger_power", "0", {"unit_of_measurement": "W"})
+    hass.states.async_set("sensor.was_power", "0", {"unit_of_measurement": "W"})
+    await add(hass, HUB, "Energie Adviseur", "hub")
+    dryer = await add(hass, appliance("Droger", "dryer", "sensor.droger_power"), "Droger", "sensor.droger_power")
+    washer = await add(
+        hass, appliance("Wasmachine", "washer", "sensor.was_power", dryer_entry=dryer.entry_id), "Wasmachine", "sensor.was_power"
+    )
+    wm, dm = washer.runtime_data, dryer.runtime_data
+    for manager, segments, name in ((wm, WASH, "Katoen 40"), (dm, DRY, "Kastdroog"), (dm, [(50, 900)], "Strijkdroog")):
+        run_cycle(manager, segments)
+        manager.label_cycle(name)
+    button = entity(hass, washer, "dry_done")
+    assert button.startswith("button.")
+
+    def plan():
+        return hass.states.get(entity(hass, washer, "laundry_plan"))
+
+    # er ligt niets klaar: afmelden kan niet
+    with pytest.raises(HomeAssistantError, match="geen droogbeurt"):
+        await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+
+    # twee wassen klaar, de droger telt twee beurten direct na elkaar als één: er blijft er één staan
+    wm.set_loads(2)
+    run_cycle(wm, WASH)
+    run_cycle(wm, WASH)
+    await hass.async_block_till_done()
+    assert (wm.loads, wm.pending_dry) == (0, 2)
+    run_cycle(dm, DRY + DRY)
+    await hass.async_block_till_done()
+    await wm.async_replan()
+    assert wm.pending_dry == 1
+    assert [s["stap"] for s in plan().attributes["planning"]] == ["Drogen (ligt klaar)"]
+
+    # met de knop afmelden: weg uit het overzicht en uit de planning
+    await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+    await hass.async_block_till_done()
+    attrs = plan().attributes
+    assert (wm.pending_dry, attrs["nog_te_drogen"], attrs["droogbeurten_die_klaarliggen"], attrs["planning"]) == (0, 0, [], [])
+    assert plan().state == "Geen wasjes gepland"
+
+    # de droger draait de eerste van twee droogbeurten: afmelden (hier via de droger) laat die staan
+    wm.set_loads(2)
+    wm.set_round_program(1, dry="Kastdroog")
+    wm.set_round_program(2, dry="Strijkdroog")
+    run_cycle(wm, WASH)
+    run_cycle(wm, WASH)
+    await hass.async_block_till_done()
+    assert wm.pending_dry_names() == ["Kastdroog", "Strijkdroog"]
+    now = time.time()
+    for i in range(31):
+        dm._feed(now - 1800 + i * 60, 900)
+    assert dm.detector.running and wm._drying_first_pending()
+    response = await hass.services.async_call(
+        DOMAIN, "mark_dry_done", {"appliance": "Droger"}, blocking=True, return_response=True
+    )
+    assert response == {"afgemeld": 1}
+    assert wm.pending_dry_names() == ["Kastdroog"]
+    # de droger is klaar: daarmee is ook de laatste weg, zonder dat de teller onder nul gaat
+    dm._feed(now + 30, 0)
+    dm._feed(now + 400, 0)
+    await hass.async_block_till_done()
+    assert (wm.pending_dry, wm.pending_dry_programs, wm.pending_dry_since) == (0, [], [])
+
+    # meer afmelden dan er klaarliggen: alleen wat er ligt
+    wm.set_loads(1)
+    run_cycle(wm, WASH)
+    await hass.async_block_till_done()
+    response = await hass.services.async_call(
+        DOMAIN, "mark_dry_done", {"appliance": "Wasmachine", "count": 3}, blocking=True, return_response=True
+    )
+    assert response == {"afgemeld": 1} and wm.pending_dry == 0
+
+    # het blijft na herladen bewaard
+    assert await hass.config_entries.async_reload(washer.entry_id)
+    await hass.async_block_till_done()
+    assert washer.runtime_data.pending_dry == 0
+
+
+async def restart(hass: HomeAssistant, entry: MockConfigEntry, freezer, down_s: float, during=None) -> None:
+    """Herstart nabootsen: het onderdeel uit, de tijd loopt door (en sensoren veranderen), weer aan."""
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    freezer.tick(down_s)
+    if during is not None:
+        during()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_restart_in_quiet_phase_keeps_cycle(hass: HomeAssistant, freezer) -> None:
+    """Herstart in een rustig stuk van het programma; na de herstart draait het apparaat weer: dezelfde beurt."""
+    set_prices(hass)
+    hass.states.async_set("sensor.vw_power", "0", {"unit_of_measurement": "W"})
+    await add(hass, HUB, "Energie Adviseur", "hub")
+    entry = await add(hass, appliance("Vaatwasser", "dishwasher", "sensor.vw_power"), "Vaatwasser", "sensor.vw_power")
+
+    async def power(watt: float) -> None:
+        hass.states.async_set("sensor.vw_power", str(watt), {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+
+    async def minutes(count: int) -> None:
+        for _ in range(count):
+            freezer.tick(60)
+            entry.runtime_data._on_tick(dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    await power(1800)
+    await minutes(20)
+    await hass.services.async_call(DOMAIN, "label_running_cycle", {"appliance": "Vaatwasser", "program": "Eco"}, blocking=True)
+    start = entry.runtime_data.detector.start
+    await power(2)  # inweken
+    await minutes(3)
+
+    # 4 minuten uit de lucht; intussen verwarmt de vaatwasser weer
+    await restart(
+        hass, entry, freezer, 240, lambda: hass.states.async_set("sensor.vw_power", "1800", {"unit_of_measurement": "W"})
+    )
+    manager = entry.runtime_data
+    assert manager.detector.running and manager.detector.start == start
+    assert manager.running_program_name == "Eco"
+    await minutes(20)
+    await power(1)
+    await minutes(7)
+    assert not manager.detector.running
+    assert len(manager.cycles) == 1
+    cycle = manager.last_cycle
+    assert cycle.start == start and manager.program_name(cycle.program_id) == "Eco"
+    assert cycle.duration_s == pytest.approx(47 * 60, abs=90)
+    # het gat van de herstart telt mee met het vermogen van daarvoor (2 W), niet als 'onbekend'
+    assert cycle.energy_kwh == pytest.approx((40 * 1800 + 7 * 2) / 60 / 1000, abs=0.03)
+
+
+async def test_restart_with_power_sensor_not_yet_available(hass: HomeAssistant, freezer) -> None:
+    """Na een herstart is de vermogenssensor er nog even niet: de oude lage meting sluit de beurt niet af."""
+    set_prices(hass)
+    hass.states.async_set("sensor.vw_power", "0", {"unit_of_measurement": "W"})
+    await add(hass, HUB, "Energie Adviseur", "hub")
+    entry = await add(hass, appliance("Vaatwasser", "dishwasher", "sensor.vw_power"), "Vaatwasser", "sensor.vw_power")
+
+    async def power(state: str) -> None:
+        hass.states.async_set("sensor.vw_power", state, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+
+    async def minutes(count: int) -> None:
+        for _ in range(count):
+            freezer.tick(60)
+            entry.runtime_data._on_tick(dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    await power("1800")
+    await minutes(20)
+    start = entry.runtime_data.detector.start
+    await power("2")
+    await minutes(3)
+    await restart(hass, entry, freezer, 60, lambda: hass.states.async_set("sensor.vw_power", "unavailable"))
+    manager = entry.runtime_data
+    await minutes(3)  # oude meting (2 W, al 7 minuten): zonder nieuwe meting nog niet afsluiten
+    assert manager.detector.running and manager.cycles == []
+    await power("1800")  # de sensor is er weer
+    await minutes(10)
+    await power("1")
+    await minutes(7)
+    assert len(manager.cycles) == 1 and manager.last_cycle.start == start
+
+
+async def test_state_sensor_restart_keeps_cycle(hass: HomeAssistant, freezer) -> None:
+    """Statussensor: na een herstart meldt de integratie even iets anders; de beurt die liep, loopt door."""
+    set_prices(hass)
+    hass.states.async_set("sensor.vw_power", "1500", {"unit_of_measurement": "W"})
+    hass.states.async_set(STATE, "Running")
+    await add(hass, HUB, "Energie Adviseur", "hub")
+    entry = await add(
+        hass,
+        appliance("Vaatwasser", "dishwasher", "sensor.vw_power", state_entity=STATE, min_running_s=0),
+        "Vaatwasser",
+        "sensor.vw_power",
+    )
+
+    async def state(value: str, watt: str | None = None) -> None:
+        hass.states.async_set(STATE, value)
+        if watt is not None:
+            hass.states.async_set("sensor.vw_power", watt, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+
+    async def minutes(count: int) -> None:
+        for _ in range(count):
+            freezer.tick(60)
+            entry.runtime_data._on_tick(dt_util.utcnow())
+        await hass.async_block_till_done()
+
+    start = entry.runtime_data.detector.start
+    assert entry.runtime_data.detector.running
+    await minutes(30)
+
+    # herstart; de integratie van het apparaat is er eerst niet en meldt daarna even 'Off'
+    await restart(hass, entry, freezer, 120, lambda: hass.states.async_set(STATE, "unavailable"))
+    manager = entry.runtime_data
+    assert manager.detector.running and manager.detector.start == start
+    await state("Off")
+    await minutes(1)
+    assert manager.detector.running
+    await state("Running")
+    await minutes(30)
+    await state("End of cycle", "1")
+    assert len(manager.cycles) == 1
+    cycle = manager.last_cycle
+    assert cycle.start == start
+    assert cycle.duration_s == pytest.approx(63 * 60, abs=2)
+
+    # een beurt die tijdens de herstart klaar is: einde bij de herstart, ook al wacht de detector even
+    await state("Running", "1500")
+    await minutes(30)
+    second = manager.detector.start
+    restarted_at = None
+
+    def finished_while_down() -> None:
+        nonlocal restarted_at
+        hass.states.async_set(STATE, "End of cycle")
+        hass.states.async_set("sensor.vw_power", "1", {"unit_of_measurement": "W"})
+        restarted_at = time.time()
+
+    await restart(hass, entry, freezer, 120, finished_while_down)
+    manager = entry.runtime_data
+    assert manager.detector.running  # nog even wachten of de status klopt
+    await minutes(11)
+    assert not manager.detector.running and len(manager.cycles) == 2
+    assert manager.last_cycle.start == second
+    assert manager.last_cycle.end == pytest.approx(restarted_at, abs=2)
+
+
+async def test_cycle_start_is_saved_right_away(hass: HomeAssistant, hass_storage, freezer) -> None:
+    """Het begin van een beurt staat meteen in de opslag, niet pas na vijf minuten."""
+    set_prices(hass)
+    hass.states.async_set("sensor.vw_power", "0", {"unit_of_measurement": "W"})
+    await add(hass, HUB, "Energie Adviseur", "hub")
+    entry = await add(hass, appliance("Vaatwasser", "dishwasher", "sensor.vw_power"), "Vaatwasser", "sensor.vw_power")
+    hass.states.async_set("sensor.vw_power", "1800", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    freezer.tick(61)
+    hass.states.async_set("sensor.vw_power", "1790", {"unit_of_measurement": "W"})
+    await hass.async_block_till_done()
+    assert entry.runtime_data.detector.running
+    freezer.tick(20)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    saved = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]["detector"]
+    assert saved["running"] and saved["start"] == entry.runtime_data.detector.start

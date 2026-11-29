@@ -83,6 +83,42 @@ class DetectorTest(unittest.TestCase):
         self.assertEqual(len(cycles), 1)
         self.assertAlmostEqual(cycles[0].duration_s, 109 * 60, delta=90)
 
+    def test_short_restart_gap_counts_with_last_power(self):
+        d = CycleDetector()
+        run(d, [(20, 1000)])
+        wh, t = d.wh, d.last_ts
+        short = CycleDetector()
+        short.load(d.to_dict(), now=t + 300, fill_s=900)  # 5 minuten uit de lucht: telt mee
+        self.assertAlmostEqual(short.wh - wh, 1000 * 300 / 3600, delta=0.1)
+        self.assertEqual(short.last_ts, t + 300)
+        long = CycleDetector()
+        long.load(d.to_dict(), now=t + 1800, fill_s=900)  # een half uur: onbekend, telt niet mee
+        self.assertEqual(long.wh, wh)
+        self.assertIsNone(long.last_ts)
+
+    def test_restart_in_quiet_phase_waits_for_new_measurement(self):
+        # herstart midden in een rustig stuk: de oude lage meting sluit de beurt niet af
+        d = CycleDetector()
+        _, t = run(d, [(20, 1800), (3, 2)])
+        self.assertIsNotNone(d.low_since)
+        d2 = CycleDetector()
+        d2.load(d.to_dict(), now=t + 240)
+        d2.hold_until = t + 240 + 600
+        self.assertIsNone(d2.update(t + 300))  # tik zonder nieuwe meting
+        self.assertTrue(d2.running)
+        cycles, end = run(d2, [(20, 1800)] + IDLE, t=t + 330)  # het apparaat draait weer
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0].start, T0)
+        self.assertIsNone(d2.hold_until)
+        # zonder nieuwe meting gaat het na het wachten weer gewoon
+        d3 = CycleDetector()
+        d3.load(d.to_dict(), now=t + 240)
+        d3.hold_until = t + 240 + 600
+        self.assertIsNone(d3.update(t + 600))
+        cycle = d3.update(t + 840)
+        self.assertIsNotNone(cycle)
+        self.assertEqual(cycle.end, d.low_since)
+
 
 def learned(name, segments, n=3):
     cycles = []
@@ -738,6 +774,42 @@ class StateSensorTest(unittest.TestCase):
         self.assertEqual(cycle.end, T0 + 1800)
         self.assertEqual(cycle.duration_s, 1800)
         self.assertEqual(cycle.paused_s, 0)
+
+    def test_other_state_right_after_restart_does_not_end_cycle(self):
+        # een integratie die na de herstart nog verbinding maakt, meldt even iets anders dan 'running'
+        first = self.detector()
+        first.update_state(T0, RUNNING)
+        for i in range(1, 121):
+            first.update(T0 + i * 10, 1500)
+        second = self.detector()
+        second.load(first.to_dict(), now=T0 + 1320, fill_s=900)
+        second.hold_until = T0 + 1320 + 600
+        self.assertIsNone(second.update_state(T0 + 1330, OTHER))
+        self.assertTrue(second.running)
+        self.assertIsNone(second.update_state(T0 + 1400, RUNNING))
+        self.assertIsNone(second.other_since)
+        for i in range(1, 121):
+            second.update(T0 + 1400 + i * 10, 1500)
+        cycle = second.update_state(T0 + 2600, OTHER)  # na het wachten: gewoon het einde
+        self.assertEqual((cycle.start, cycle.end), (T0, T0 + 2600))
+        self.assertAlmostEqual(cycle.energy_kwh, 1.5 * 2600 / 3600, delta=0.01)
+
+    def test_program_ended_during_restart_ends_at_first_other_state(self):
+        first = self.detector()
+        first.update_state(T0, RUNNING)
+        for i in range(1, 121):
+            first.update(T0 + i * 10, 1500)
+        second = self.detector()
+        second.load(first.to_dict(), now=T0 + 1320, fill_s=900)
+        second.hold_until = T0 + 1320 + 600
+        second.update(T0 + 1320, 2)
+        self.assertIsNone(second.update_state(T0 + 1320, OTHER))  # klaar tijdens de herstart
+        self.assertIsNone(second.update(T0 + 1800))
+        cycle = second.update(T0 + 1920)  # het wachten is voorbij
+        self.assertEqual(cycle.end, T0 + 1320)
+        self.assertAlmostEqual(cycle.energy_kwh, 1.5 * 1320 / 3600, delta=0.01)
+        self.assertFalse(second.running)
+        self.assertIsNone(second.hold_until)
 
     def test_state_survives_restart_during_pause(self):
         first = self.detector()

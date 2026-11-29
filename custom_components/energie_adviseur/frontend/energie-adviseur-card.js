@@ -1,4 +1,4 @@
-/* Energie Adviseur card v1.0.0
+/* Energie Adviseur card v1.1.0
  * Eén overzicht van de integratie Energie Adviseur voor het mobiele dashboard (/mobile-first, pop-up #energie):
  * de wasdag (aantal wasjes, was- en droogprogramma per ronde, de planning van wasmachine en droger door elkaar)
  * en per apparaat het programma en het beste startmoment.
@@ -90,7 +90,15 @@
     .disc.on { background: var(--ea-on); color: var(--ea-on-ink); }
     .disc.good { background: var(--ea-good); color: var(--ea-good-ink); }
     .pair .state { flex: 1 1 100%; padding-left: 16px; }
-    .after { margin-top: 12px; }
+    .after { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+    .after p { flex: 1 1 150px; min-width: 0; }
+    button.chip {
+      height: 40px; border-radius: 999px; border: 0; padding: 0 16px 0 12px; cursor: pointer; flex: none;
+      background: var(--ea-sunken); color: var(--ea-ink); font: inherit; font-weight: 600; font-size: 13px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; --mdc-icon-size: 18px;
+      min-width: 128px; transition: background-color .2s ease;
+    }
+    button.chip.confirm { background: var(--ea-on); color: var(--ea-on-ink); }
 
     /* planning */
     .next { font-family: var(--ea-display); font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; text-wrap: balance; }
@@ -133,6 +141,7 @@
     @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   `;
 
+  const CONFIRM_MS = 4000; // zo lang wacht 'Al gedroogd' op de tweede tik
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const known = (s) => s && !["unknown", "unavailable", ""].includes(s.state);
   const euro = (v) => `€ ${Number(v).toFixed(2).replace(".", ",")}`;
@@ -147,6 +156,7 @@
       this._seen = null; // handtekening van de entiteiten waar de kaart naar kijkt
       this._dirty = false; // er is iets veranderd terwijl een keuzelijst open stond
       this._busy = null; // tijdstip van de laatste wijziging: de planning wordt opnieuw berekend
+      this._confirmDry = null; // tijdstip van de eerste tik op 'Al gedroogd'
       this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
       this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
       this.shadowRoot.addEventListener("focusout", () => setTimeout(() => this._dirty && this._render(), 0));
@@ -313,10 +323,15 @@
 
       const waiting = (a.droogbeurten_die_klaarliggen || []).filter(Boolean);
       const pending = Number(a.nog_te_drogen || 0);
+      // eerst tikken vraagt om bevestiging: afmelden is niet terug te draaien
+      const confirming = this._confirmDry && Date.now() - this._confirmDry < CONFIRM_MS;
       const after = pending
-        ? `<p class="after small muted">Ligt klaar om te drogen: ${
+        ? `<div class="after"><p class="small muted">Ligt klaar om te drogen: ${
             waiting.length ? esc(waiting.join(", ")) : `${pending} ${pending === 1 ? "was" : "wassen"}`
-          }.</p>`
+          }.</p>
+          <button class="chip ${confirming ? "confirm" : ""}" data-action="dry-done"
+            aria-label="${confirming ? "Tik nog eens om de oudste droogbeurt af te melden" : "Een droogbeurt is al gedroogd"}">
+            <ha-icon icon="mdi:check"></ha-icon>${confirming ? "Bevestigen" : "Al gedroogd"}</button></div>`
         : "";
 
       return `<div class="label">Wasdag</div>
@@ -492,6 +507,22 @@
         const max = Number(state.attributes.max ?? 6);
         const value = Math.min(max, Math.max(0, Math.round(Number(state.state) || 0) + Number(button.dataset.delta)));
         this._call("number", "set_value", { entity_id: ids.loads, value });
+      } else if (button.dataset.action === "dry-done") {
+        if (!this._confirmDry || Date.now() - this._confirmDry >= CONFIRM_MS) {
+          this._confirmDry = Date.now();
+          this._render();
+          setTimeout(() => {
+            if (this._confirmDry && Date.now() - this._confirmDry >= CONFIRM_MS) {
+              this._confirmDry = null;
+              this._render();
+            }
+          }, CONFIRM_MS + 50);
+          return;
+        }
+        this._confirmDry = null;
+        const l = this._config.laundry;
+        if (l.appliance) this._call("energie_adviseur", "mark_dry_done", { appliance: l.appliance });
+        else this._call("button", "press", { entity_id: l.dry_done || `button.${l.prefix}_droogbeurt_gedaan` });
       }
     }
 
