@@ -260,6 +260,7 @@ def plan_chain(
     pending_dry_washed_at: list[float | None] | None = None,
     day_ends: list[float] | None = None,
     base: list[float] | None = None,
+    dry_allowed: list[bool] | None = None,
 ) -> ChainPlan | None:
     """Plan `loads` wasjes met elk een droogbeurt, plus `pending_dry` losse droogbeurten.
 
@@ -278,8 +279,13 @@ def plan_chain(
 
     `base` is het verbruik (W) per blok van apparaten buiten dit plan die al draaien of
     gepland staan; zonne-overschot dat zij gebruiken, telt voor dit plan niet mee.
+
+    `allowed` zegt per blok of de wasmachine daar mag starten, `dry_allowed` hetzelfde
+    voor de droger (elk apparaat heeft zijn eigen venster). Zonder `dry_allowed` geldt
+    `allowed` voor beide.
     """
     size = len(grid)
+    masks = {"wash": allowed, "dry": allowed if dry_allowed is None else dry_allowed}
     other = add_loads(size, base)
     gap = int(-(-gap_s // SLOT_S))
     max_wait = int(max_wait_s // SLOT_S)
@@ -319,8 +325,9 @@ def plan_chain(
         """Begin van de dag waarin blok `start` valt."""
         return max((m for m in mid_idx if m <= start), default=0)
 
-    def ok(idx: int) -> bool:
-        return allowed is None or (idx < len(allowed) and allowed[idx])
+    def ok(idx: int, kind: str) -> bool:
+        mask = masks[kind]
+        return mask is None or (idx < len(mask) and mask[idx])
 
     def bounds(job: Job) -> tuple[int, int]:
         """Toegestaan bereik voor de start van job, gegeven de andere jobs."""
@@ -350,8 +357,8 @@ def plan_chain(
                 hi = min(hi, partner.end + max_wait, day_hi(partner.end))
         return lo, hi
 
-    def first_allowed(lo: int, hi: int) -> int | None:
-        return next((i for i in range(lo, hi + 1) if ok(i)), None)
+    def first_allowed(lo: int, hi: int, kind: str) -> int | None:
+        return next((i for i in range(lo, hi + 1) if ok(i, kind)), None)
 
     def compact(origin: int) -> bool:
         """Zet alles zo vroeg mogelijk neer vanaf origin."""
@@ -360,26 +367,26 @@ def plan_chain(
             top = size - len(job.profile)
             job.fixed = False
             if job.latest is None:
-                s = first_allowed(max(job.earliest, d_next, origin), top)
+                s = first_allowed(max(job.earliest, d_next, origin), top, "dry")
             else:
                 # gebonden aan zijn was: schuift niet mee met het startpunt
                 lo = max(job.earliest, d_next)
-                s = first_allowed(lo, min(top, job.latest))
+                s = first_allowed(lo, min(top, job.latest), "dry")
                 if s is None:
-                    s, job.fixed = first_allowed(lo, top), True
+                    s, job.fixed = first_allowed(lo, top, "dry"), True
             if s is None:
                 return False
             job.start, d_next = s, s + len(job.profile)
         for wash, dry in zip(washes, dries):
-            s = first_allowed(w_next, size - len(wash.profile))
+            s = first_allowed(w_next, size - len(wash.profile), "wash")
             while s is not None:
                 wash.start = s
                 d_lo = max(wash.end + gap, d_next)
-                d = first_allowed(d_lo, min(wash.end + max_wait, day_hi(wash.end), size - len(dry.profile)))
+                d = first_allowed(d_lo, min(wash.end + max_wait, day_hi(wash.end), size - len(dry.profile)), "dry")
                 if d is not None:
                     break
                 # droger te lang bezet of buiten venster: was later starten
-                s = first_allowed(max(s + 1, d_lo - max_wait - len(wash.profile)), size - len(wash.profile))
+                s = first_allowed(max(s + 1, d_lo - max_wait - len(wash.profile)), size - len(wash.profile), "wash")
             if s is None:
                 return False
             dry.start = d
@@ -421,7 +428,7 @@ def plan_chain(
                 current = _added_cost(grid, base, job.start, job.profile)
                 choice = job.start
                 for idx in range(lo, hi + 1):
-                    if not ok(idx) or not (grid.aligned(idx) or idx == lo):
+                    if not ok(idx, job.kind) or not (grid.aligned(idx) or idx == lo):
                         continue
                     cost = _added_cost(grid, base, idx, job.profile)
                     if cost < current - 1e-6:

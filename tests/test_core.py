@@ -437,6 +437,32 @@ class ChainTest(unittest.TestCase):
         self.check(plan, 2)
         self.assertTrue(all(j.start >= 36 for j in plan.jobs))
 
+    def test_dryer_has_its_own_window(self):
+        # raster van 12:00 tot middernacht; pas om 18:00 thuis. De wasmachine mag tot 20:00 starten,
+        # de droger tot 22:00. Was van 2u25 en droogbeurt van 2u30, zoals Katoen 30 en Katoen zon droog.
+        wash, dry = [500.0] * 29, [400.0] * 30
+        grid = build_grid(T0, hourly([0.25] * 12))
+        home, wash_end, dry_end = 6 * 12, 8 * 12, 10 * 12
+        washer = [home <= i <= wash_end for i in range(len(grid))]
+        dryer = [home <= i <= dry_end for i in range(len(grid))]
+        # met het venster van de wasmachine voor allebei past de droogbeurt niet meer na de was
+        self.assertIsNone(plan_chain(grid, wash, dry, 1, allowed=washer))
+        plan = plan_chain(grid, wash, dry, 1, allowed=washer, dry_allowed=dryer)
+        self.check(plan, 1)
+        w = next(j for j in plan.jobs if j.kind == "wash")
+        d = next(j for j in plan.jobs if j.kind == "dry")
+        self.assertTrue(home <= w.start <= wash_end)
+        self.assertTrue(wash_end < d.start <= dry_end)
+        self.assertLessEqual(d.end, len(grid))
+
+    def test_dry_window_does_not_apply_to_the_washer(self):
+        # de droger mag de hele dag, de wasmachine pas vanaf 3 uur: de was schuift niet naar voren
+        grid = build_grid(T0, hourly([0.05] * 3 + [0.3] * 9))
+        washer = [i >= 36 for i in range(len(grid))]
+        plan = plan_chain(grid, self.WASH, self.DRY, 1, allowed=washer, dry_allowed=[True] * len(grid))
+        self.check(plan, 1)
+        self.assertGreaterEqual(next(j for j in plan.jobs if j.kind == "wash").start, 36)
+
     def test_does_not_fit(self):
         self.assertIsNone(plan_chain(build_grid(T0, hourly([0.2] * 3)), self.WASH, self.DRY, 2))
 

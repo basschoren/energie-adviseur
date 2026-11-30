@@ -924,6 +924,8 @@ class ApplianceManager:
             plan, unplanned = None, 0
             if dryer is not None and grid is not None and (washes or loose) and all(washes + dries + loose):
                 allowed = market.allowed(grid, *self.window)
+                # de droger heeft zijn eigen venster: die mag vaak later starten dan de wasmachine
+                dry_allowed = market.allowed(grid, *dryer.window)
                 # beurten die nu draaien (ook van andere apparaten) gebruiken al een deel van het zonne-overschot
                 base = market.other_load(grid, skip_plan_of=self.entry.entry_id)
                 # de droger is bezet tot het programma dat nu draait klaar is
@@ -944,6 +946,7 @@ class ApplianceManager:
                             dryer_free_at=dryer_free,
                             pending_dry_ready_at=ready,
                             allowed=allowed,
+                            dry_allowed=dry_allowed,
                             # drogen hoort bij de was: op dezelfde dag en hooguit 3 uur erna
                             pending_dry_washed_at=washed_at,
                             day_ends=[market.day_bounds(day)[1] for day in range(-1, 3)],
